@@ -27,3 +27,6 @@ storage/data/result/
 # Common generated binaries / exports
 *.log
 *.tmp
+storage/logs
+storage/runtime/paddle/.paddlex
+storage/runtime

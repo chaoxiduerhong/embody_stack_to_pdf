@@ -19,7 +19,18 @@ import xml.etree.ElementTree as ET
 import fitz
 
 from app.logs.syslog import SysLog
+from app.pdf_pipeline.preview_server import start_preview_server
 from config.pipeline import pipeline_conf
+
+SVG_NAMESPACE_URI = "http://www.w3.org/2000/svg"
+XLINK_NAMESPACE_URI = "http://www.w3.org/1999/xlink"
+INKSCAPE_NAMESPACE_URI = "http://www.inkscape.org/namespaces/inkscape"
+SODIPODI_NAMESPACE_URI = "http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd"
+
+ET.register_namespace("", SVG_NAMESPACE_URI)
+ET.register_namespace("xlink", XLINK_NAMESPACE_URI)
+ET.register_namespace("inkscape", INKSCAPE_NAMESPACE_URI)
+ET.register_namespace("sodipodi", SODIPODI_NAMESPACE_URI)
 
 
 ROOT_DIR = pipeline_conf.root_dir
@@ -31,6 +42,31 @@ PRE_BOX_DIR = ORIGIN_BBOX_SVG_DIR
 SVG_DIR = ORIGIN_SVG_DIR
 LOGGER = SysLog(mark="pdf_pipeline")
 TABLE_JSON_NAME = "tables.json"
+RESULT_SVG_NAME = "result.svg"
+STRICT_SELECTION_ONLY = True
+TITLE_BLOCK_TABLE_SUBTYPES = {"revision_and_title_block", "product_title_block"}
+TITLE_BLOCK_TRANSLATION_KEEP_UNITS = {
+    "/",
+    "%",
+    "v",
+    "a",
+    "w",
+    "kw",
+    "kw/h",
+    "rpm",
+    "mm",
+    "cm",
+    "m",
+    "ms",
+    "s",
+    "n",
+    "n.m",
+    "n·m",
+    "nm",
+    "arcmin",
+}
+PADDLE_OCR_INSTANCE = None
+PADDLE_OCR_UNAVAILABLE_REASON: str | None = None
 
 
 @dataclass(frozen=True)
@@ -98,7 +134,7 @@ class SelectionCandidate:
     reason: str
 
 
-SVG_NS = {"svg": "http://www.w3.org/2000/svg"}
+SVG_NS = {"svg": SVG_NAMESPACE_URI}
 PRE_BOX_COLORS = [
     "#d97706",
     "#059669",
@@ -148,6 +184,43 @@ def _log_error(message: str) -> None:
     LOGGER.error(message)
 
 
+@contextlib.contextmanager
+def _sanitized_weasyprint_environment():
+    if os.name != "nt":
+        yield
+        return
+
+    original_path = os.environ.get("PATH", "")
+    path_items: list[str] = []
+    seen: set[str] = set()
+    for raw_item in original_path.split(os.pathsep):
+        item = raw_item.strip()
+        if not item:
+            continue
+        normalized = os.path.normcase(item.rstrip("\\/"))
+        if normalized in seen:
+            continue
+        seen.add(normalized)
+        path_items.append(item)
+
+    preferred_items = [item for item in path_items if "gtk" in item.lower() and "bin" in item.lower()]
+    preferred_keys = {os.path.normcase(item.rstrip("\\/")) for item in preferred_items}
+    filtered_items = [
+        item
+        for item in path_items
+        if "freecad" not in item.lower() and os.path.normcase(item.rstrip("\\/")) not in preferred_keys
+    ]
+    os.environ["PATH"] = os.pathsep.join(preferred_items + filtered_items)
+    try:
+        yield
+    finally:
+        os.environ["PATH"] = original_path
+
+
+def _strict_selection_only_enabled() -> bool:
+    return STRICT_SELECTION_ONLY
+
+
 def _prefix_svg_ids(svg: str, prefix: str) -> str:
     """Avoid duplicate ids when multiple PDF pages are embedded in one SVG."""
     ids = set(re.findall(r'\bid="([^"]+)"', svg))
@@ -174,13 +247,27 @@ def _svg_inner(svg: str) -> str:
     return svg[root_match.end() : end].strip()
 
 
+def _normalize_svg_markup(svg: str) -> str:
+    svg = svg.replace(f'xmlns:ns0="{SVG_NAMESPACE_URI}"', f'xmlns="{SVG_NAMESPACE_URI}"')
+    svg = re.sub(r"(<\/?)ns0:", r"\1", svg)
+    return svg
+
+
+def _validate_svg_namespace(svg: str, label: str) -> None:
+    root_match = re.search(r"<svg\b([^>]*)>", svg, flags=re.S)
+    if root_match is None or f'xmlns="{SVG_NAMESPACE_URI}"' not in root_match.group(1):
+        raise ValueError(f"{label} is missing default SVG namespace.")
+
+
 def _svg_root_namespace_attrs(svg: str) -> str:
     match = re.search(r"<(?:[\w.-]+:)?svg\b([^>]*)>", svg, flags=re.S)
     if not match:
         raise ValueError("SVG root element not found.")
     attrs = match.group(1)
     namespace_attrs = re.findall(r'\s+xmlns(?::[\w.-]+)?="[^"]+"', attrs)
-    return "".join(namespace_attrs)
+    svg_namespace_attr = f' xmlns="{SVG_NAMESPACE_URI}"'
+    kept_attrs = [attr for attr in namespace_attrs if SVG_NAMESPACE_URI not in attr]
+    return svg_namespace_attr + "".join(kept_attrs)
 
 
 def _parse_svg_attrs(tag: str) -> dict[str, str]:
@@ -404,13 +491,47 @@ def _svg_without_selection_boxes(svg: str) -> str:
         parent = parent_map.get(selection.element)
         if parent is not None:
             parent.remove(selection.element)
-    return ET.tostring(tree.getroot(), encoding="unicode")
+    normalized = _normalize_svg_markup(ET.tostring(tree.getroot(), encoding="unicode"))
+    _validate_svg_namespace(normalized, "cleaned svg")
+    return normalized
 
 
 def _svg_background_rect(box: Box) -> str:
     return (
         f'<rect x="{box.x0:g}" y="{box.y0:g}" width="{box.width:g}" '
         f'height="{box.height:g}" fill="#ffffff" stroke="none"/>\n'
+    )
+
+
+def _svg_background_rect_local(width: float, height: float) -> str:
+    return (
+        f'<rect x="0" y="0" width="{width:g}" '
+        f'height="{height:g}" fill="#ffffff" stroke="none"/>\n'
+    )
+
+
+def _build_strict_cropped_svg(
+    namespace_attrs: str,
+    inner: str,
+    box: Box,
+    clip_id: str,
+) -> str:
+    return (
+        '<?xml version="1.0" encoding="UTF-8" standalone="no"?>\n'
+        f'<svg{namespace_attrs} width="{box.width:g}" height="{box.height:g}" '
+        f'viewBox="0 0 {box.width:g} {box.height:g}" '
+        'version="1.1" overflow="hidden">\n'
+        "  <defs>\n"
+        f'    <clipPath id="{clip_id}"><rect x="0" y="0" width="{box.width:g}" height="{box.height:g}"/></clipPath>\n'
+        "  </defs>\n"
+        f"{_svg_background_rect_local(box.width, box.height)}"
+        f'  <g clip-path="url(#{clip_id})">\n'
+        f'    <svg x="0" y="0" width="{box.width:g}" height="{box.height:g}" '
+        f'viewBox="{box.x0:g} {box.y0:g} {box.width:g} {box.height:g}" overflow="hidden">\n'
+        f"{inner}\n"
+        "    </svg>\n"
+        "  </g>\n"
+        "</svg>\n"
     )
 
 
@@ -505,6 +626,19 @@ def _extract_region_text(pdf_path: Path | None, page_number: int | None, page_bo
             return doc[page_number - 1].get_text("text", clip=clip).strip()
     except Exception:
         return ""
+
+
+def _extract_region_words(pdf_path: Path | None, page_number: int | None, page_box: Box) -> list[tuple]:
+    if pdf_path is None or page_number is None:
+        return []
+    try:
+        with fitz.open(pdf_path) as doc:
+            if page_number < 1 or page_number > doc.page_count:
+                return []
+            clip = fitz.Rect(page_box.x0, page_box.y0, page_box.x1, page_box.y1)
+            return doc[page_number - 1].get_text("words", clip=clip)
+    except Exception:
+        return []
 
 
 def _has_chinese(text: str) -> bool:
@@ -796,6 +930,8 @@ def _detect_table_inner_images(
             f"{inner}\n"
             "</svg>\n"
         )
+        cropped_svg = _normalize_svg_markup(cropped_svg)
+        _validate_svg_namespace(cropped_svg, f"table asset {image_path.name}")
         image_path.write_text(cropped_svg, encoding="utf-8")
         nested_text = best_cell.get("text", "")
         assets.append(
@@ -854,6 +990,8 @@ def _crop_restored_image_cells(
                 f"{inner}\n"
                 "</svg>\n"
             )
+            cropped_svg = _normalize_svg_markup(cropped_svg)
+            _validate_svg_namespace(cropped_svg, f"table asset {image_path.name}")
             image_path.write_text(cropped_svg, encoding="utf-8")
             asset = {
                 "id": image_path.stem,
@@ -896,67 +1034,742 @@ def _assign_images_to_cells(table_data: dict) -> None:
                 best_cell["image_assets"].append(image_asset)
 
 
-def _table_from_region(result_dir: Path, metadata: dict, region: dict) -> dict | None:
-    source_pdf = region.get("source_pdf")
-    if not source_pdf or not region.get("page_number"):
-        return None
-    pdf_path = ROOT_DIR / source_pdf
-    if not pdf_path.exists():
-        return None
-    page_bbox = region.get("page_bbox") or {}
-    clip = fitz.Rect(
-        page_bbox.get("x", 0.0),
-        page_bbox.get("y", 0.0),
-        page_bbox.get("x", 0.0) + page_bbox.get("width", 0.0),
-        page_bbox.get("y", 0.0) + page_bbox.get("height", 0.0),
-    )
-    with fitz.open(pdf_path) as doc:
-        page = doc[int(region["page_number"]) - 1]
-        with contextlib.redirect_stdout(io.StringIO()):
-            finder = page.find_tables(clip=clip)
-        tables = list(finder.tables)
-    if not tables:
-        return None
+def render_region_svg_to_image(source_svg: Path, scale: float = 4.0) -> dict:
+    try:
+        import numpy as np
+        from PIL import Image
+    except Exception as exc:
+        raise RuntimeError("SVG rendering requires PyMuPDF, Pillow, and numpy.") from exc
 
-    main_table = max(
-        tables,
-        key=lambda table: _rect_overlap_area(tuple(table.bbox), (clip.x0, clip.y0, clip.x1, clip.y1)),
+    svg_text = source_svg.read_text(encoding="utf-8")
+    with fitz.open(stream=svg_text.encode("utf-8"), filetype="svg") as doc:
+        page = doc[0]
+        pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
+        with Image.open(io.BytesIO(pix.tobytes("png"))) as image:
+            rgb_image = image.convert("RGB")
+            width, height = rgb_image.size
+            array = np.array(rgb_image)
+    svg_width = max(_parse_svg_number(ET.fromstring(svg_text).attrib.get("width")) or float(width), 1.0)
+    svg_height = max(_parse_svg_number(ET.fromstring(svg_text).attrib.get("height")) or float(height), 1.0)
+    return {
+        "source_svg": source_svg,
+        "image": array,
+        "width": width,
+        "height": height,
+        "svg_width": svg_width,
+        "svg_height": svg_height,
+        "scale_x": svg_width / max(width, 1),
+        "scale_y": svg_height / max(height, 1),
+    }
+
+
+def _cluster_axis_positions(values: list[float], tolerance: float = 6.0) -> list[float]:
+    if not values:
+        return []
+    ordered = sorted(float(value) for value in values)
+    clusters: list[list[float]] = [[ordered[0]]]
+    for value in ordered[1:]:
+        if abs(value - clusters[-1][-1]) <= tolerance:
+            clusters[-1].append(value)
+        else:
+            clusters.append([value])
+    return [sum(cluster) / len(cluster) for cluster in clusters]
+
+
+def _extract_axis_positions(mask, axis: str, min_length_ratio: float, tolerance: float = 6.0) -> list[float]:
+    import numpy as np
+
+    if axis == "x":
+        axis_sum = mask.sum(axis=0) / 255.0
+        threshold = max(6.0, mask.shape[0] * min_length_ratio)
+    else:
+        axis_sum = mask.sum(axis=1) / 255.0
+        threshold = max(6.0, mask.shape[1] * min_length_ratio)
+
+    positions: list[float] = []
+    start_index: int | None = None
+    for index, value in enumerate(axis_sum.tolist()):
+        if value >= threshold and start_index is None:
+            start_index = index
+        elif value < threshold and start_index is not None:
+            positions.append((start_index + index - 1) / 2.0)
+            start_index = None
+    if start_index is not None:
+        positions.append((start_index + len(axis_sum) - 1) / 2.0)
+    return _cluster_axis_positions(positions, tolerance=tolerance)
+
+
+def _normalize_grid_edges(line_positions: list[float], start: float, end: float, min_gap: float = 8.0) -> list[float]:
+    edges = _cluster_axis_positions([start, *line_positions, end], tolerance=max(2.0, min_gap / 2.0))
+    normalized: list[float] = []
+    for value in edges:
+        if not normalized or abs(value - normalized[-1]) >= min_gap:
+            normalized.append(value)
+    if normalized[0] > start + 1.5:
+        normalized.insert(0, start)
+    else:
+        normalized[0] = start
+    if normalized[-1] < end - 1.5:
+        normalized.append(end)
+    else:
+        normalized[-1] = end
+    return normalized
+
+
+def detect_table_grid_from_image(rendered: dict, region: dict, allow_full_region_fallback: bool = True) -> list[dict]:
+    try:
+        import cv2
+        import numpy as np
+    except Exception as exc:
+        raise RuntimeError("SVG-only table detection requires opencv-python and numpy.") from exc
+
+    image = rendered["image"]
+    gray = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY)
+    blurred = cv2.GaussianBlur(gray, (3, 3), 0)
+    _, binary_inv = cv2.threshold(blurred, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+    height, width = binary_inv.shape
+
+    horizontal_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (max(14, width // 18), 1))
+    vertical_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (1, max(14, height // 18)))
+    horizontal = cv2.dilate(cv2.erode(binary_inv, horizontal_kernel), horizontal_kernel)
+    vertical = cv2.dilate(cv2.erode(binary_inv, vertical_kernel), vertical_kernel)
+    line_mask = cv2.bitwise_or(horizontal, vertical)
+    grouped_mask = cv2.dilate(line_mask, cv2.getStructuringElement(cv2.MORPH_RECT, (7, 7)))
+    contours, _ = cv2.findContours(grouped_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+    candidates: list[dict] = []
+    for contour in contours:
+        x, y, box_width, box_height = cv2.boundingRect(contour)
+        area_ratio = (box_width * box_height) / max(width * height, 1)
+        if box_width < max(48, width * 0.18) or box_height < max(36, height * 0.12):
+            continue
+        if area_ratio < 0.03:
+            continue
+        local_vertical = vertical[y : y + box_height, x : x + box_width]
+        local_horizontal = horizontal[y : y + box_height, x : x + box_width]
+        x_edges = _normalize_grid_edges(
+            _extract_axis_positions(local_vertical, "x", min_length_ratio=0.42),
+            0.0,
+            float(box_width),
+            min_gap=max(8.0, box_width / 40.0),
+        )
+        y_edges = _normalize_grid_edges(
+            _extract_axis_positions(local_horizontal, "y", min_length_ratio=0.42),
+            0.0,
+            float(box_height),
+            min_gap=max(8.0, box_height / 28.0),
+        )
+        row_count = max(0, len(y_edges) - 1)
+        col_count = max(0, len(x_edges) - 1)
+        if row_count < 2 or col_count < 2:
+            continue
+        candidates.append(
+            {
+                "pixel_bbox": [int(x), int(y), int(box_width), int(box_height)],
+                "x_edges": x_edges,
+                "y_edges": y_edges,
+                "row_count": row_count,
+                "col_count": col_count,
+                "grid_detection_method": "opencv_line_mask",
+                "table_detection_confidence": min(
+                    0.99,
+                    0.4
+                    + min(0.25, area_ratio * 1.8)
+                    + min(0.17, row_count * 0.025)
+                    + min(0.17, col_count * 0.025),
+                ),
+            }
+        )
+
+    if not candidates and allow_full_region_fallback:
+        x_edges = _normalize_grid_edges(
+            _extract_axis_positions(vertical, "x", min_length_ratio=0.5),
+            0.0,
+            float(width),
+            min_gap=max(8.0, width / 40.0),
+        )
+        y_edges = _normalize_grid_edges(
+            _extract_axis_positions(horizontal, "y", min_length_ratio=0.5),
+            0.0,
+            float(height),
+            min_gap=max(8.0, height / 28.0),
+        )
+        if len(x_edges) >= 3 and len(y_edges) >= 3:
+            candidates.append(
+                {
+                    "pixel_bbox": [0, 0, width, height],
+                    "x_edges": x_edges,
+                    "y_edges": y_edges,
+                    "row_count": len(y_edges) - 1,
+                    "col_count": len(x_edges) - 1,
+                    "grid_detection_method": "opencv_line_mask_full_region",
+                    "table_detection_confidence": 0.52,
+                }
+            )
+
+    candidates.sort(
+        key=lambda item: (
+            -float(item["table_detection_confidence"]),
+            -int(item["pixel_bbox"][2]) * int(item["pixel_bbox"][3]),
+            int(item["pixel_bbox"][1]),
+            int(item["pixel_bbox"][0]),
+        )
     )
-    main_bbox = tuple(float(v) for v in main_table.bbox)
-    nested_tables = [table for table in tables if table is not main_table]
-    rows = _table_cell_grid(main_table)
-    _restore_missing_table_columns(rows, main_bbox, main_table.col_count)
+    return candidates
+
+
+def _pixel_bbox_to_svg_bbox(rendered: dict, pixel_bbox: list[int | float]) -> tuple[float, float, float, float]:
+    x, y, width, height = [float(value) for value in pixel_bbox]
+    return (
+        x * rendered["scale_x"],
+        y * rendered["scale_y"],
+        (x + width) * rendered["scale_x"],
+        (y + height) * rendered["scale_y"],
+    )
+
+
+def _svg_crop_from_pixel_bbox(image, pixel_bbox: list[int | float], pad: int = 4):
+    x, y, width, height = [int(round(float(value))) for value in pixel_bbox]
+    x0 = max(0, x - pad)
+    y0 = max(0, y - pad)
+    x1 = min(image.shape[1], x + width + pad)
+    y1 = min(image.shape[0], y + height + pad)
+    return image[y0:y1, x0:x1]
+
+
+def _grid_candidate_is_reasonable_for_region(grid: dict, rendered: dict, region: dict) -> bool:
+    pixel_bbox = [float(value) for value in grid["pixel_bbox"]]
+    bbox_area = pixel_bbox[2] * pixel_bbox[3]
+    total_area = max(float(rendered["width"]) * float(rendered["height"]), 1.0)
+    area_ratio = bbox_area / total_area
+    row_count = int(grid.get("row_count") or 0)
+    col_count = int(grid.get("col_count") or 0)
+
+    if row_count < 2 or col_count < 2:
+        return False
+    if area_ratio < 0.03:
+        return False
+
+    content_type = region.get("content_type")
+    if content_type == "structure_diagram" and region.get("type") != "table":
+        return area_ratio >= 0.7 and row_count >= 8 and col_count >= 3
+    if content_type == "unknown":
+        return area_ratio >= 0.06 and (row_count * col_count >= 4)
+    return True
+
+
+def _ensure_local_paddle_dirs() -> Path:
+    paddle_root = ROOT_DIR / "storage" / "runtime" / "paddle"
+    paddle_root.mkdir(parents=True, exist_ok=True)
+    os.environ["PADDLE_HOME"] = str(paddle_root)
+    os.environ["XDG_CACHE_HOME"] = str(paddle_root / ".cache")
+    os.environ["HOME"] = str(paddle_root)
+    os.environ["USERPROFILE"] = str(paddle_root)
+    Path(os.environ["XDG_CACHE_HOME"]).mkdir(parents=True, exist_ok=True)
+    (paddle_root / ".cache" / "paddle" / "dataset").mkdir(parents=True, exist_ok=True)
+    return paddle_root
+
+
+def _get_paddle_ocr():
+    global PADDLE_OCR_INSTANCE
+    global PADDLE_OCR_UNAVAILABLE_REASON
+    if PADDLE_OCR_INSTANCE is not None:
+        return PADDLE_OCR_INSTANCE
+    if PADDLE_OCR_UNAVAILABLE_REASON:
+        raise RuntimeError(PADDLE_OCR_UNAVAILABLE_REASON)
+    _ensure_local_paddle_dirs()
+    try:
+        from paddleocr import PaddleOCR
+    except Exception as exc:
+        PADDLE_OCR_UNAVAILABLE_REASON = f"paddleocr is unavailable: {exc}"
+        raise RuntimeError(PADDLE_OCR_UNAVAILABLE_REASON) from exc
+    try:
+        PADDLE_OCR_INSTANCE = PaddleOCR(use_textline_orientation=True, lang="ch")
+        return PADDLE_OCR_INSTANCE
+    except Exception as exc:
+        PADDLE_OCR_UNAVAILABLE_REASON = f"paddleocr initialization failed: {exc}"
+        raise RuntimeError(PADDLE_OCR_UNAVAILABLE_REASON) from exc
+
+
+def _extract_table_text_from_pdf_cells(region: dict, rows: list[list[dict]]) -> bool:
+    source_pdf_text = region.get("source_pdf")
+    page_number = region.get("page_number")
+    if not source_pdf_text or not page_number:
+        return False
+    pdf_path = ROOT_DIR / source_pdf_text
+    if not pdf_path.exists():
+        return False
+
+    region_page_bbox = region.get("page_bbox") or {}
+    region_box = Box(
+        float(region_page_bbox.get("x", 0.0)),
+        float(region_page_bbox.get("y", 0.0)),
+        float(region_page_bbox.get("x", 0.0) + region_page_bbox.get("width", 0.0)),
+        float(region_page_bbox.get("y", 0.0) + region_page_bbox.get("height", 0.0)),
+    )
+    words = _extract_region_words(pdf_path, int(page_number), region_box)
+    if not words:
+        return False
+
+    region_offset_x = float(region_page_bbox.get("x", 0.0))
+    region_offset_y = float(region_page_bbox.get("y", 0.0))
+    populated = False
+    for row in rows:
+        for cell in row:
+            bbox = cell.get("bbox") or []
+            if len(bbox) != 4:
+                continue
+            cell_rect = (
+                region_offset_x + float(bbox[0]),
+                region_offset_y + float(bbox[1]),
+                region_offset_x + float(bbox[2]),
+                region_offset_y + float(bbox[3]),
+            )
+            cell_words = []
+            for word in words:
+                wx0, wy0, wx1, wy1, text = float(word[0]), float(word[1]), float(word[2]), float(word[3]), str(word[4])
+                word_rect = (wx0, wy0, wx1, wy1)
+                if _rect_overlap_area(cell_rect, word_rect) > 0:
+                    cell_words.append((wy0, wx0, text))
+            if cell_words:
+                cell_words.sort(key=lambda item: (round(item[0], 1), item[1]))
+                text = _clean_cell_text(" ".join(item[2] for item in cell_words))
+                cell["text"] = text
+                cell["translated_text"] = text
+                populated = True
+    return populated
+
+
+def _ocr_table_cells_with_paddle(rendered: dict, rows: list[list[dict]]) -> bool:
+    try:
+        ocr = _get_paddle_ocr()
+    except Exception as exc:
+        _log_warn(f"local paddleocr unavailable: {exc}")
+        return False
+
+    image = rendered["image"]
+    populated = False
+    for row in rows:
+        for cell in row:
+            bbox = cell.get("bbox") or []
+            if len(bbox) != 4:
+                continue
+            scale_x = 1.0 / max(rendered["scale_x"], 1e-6)
+            scale_y = 1.0 / max(rendered["scale_y"], 1e-6)
+            pixel_bbox = [
+                float(bbox[0]) * scale_x,
+                float(bbox[1]) * scale_y,
+                max((float(bbox[2]) - float(bbox[0])) * scale_x, 1.0),
+                max((float(bbox[3]) - float(bbox[1])) * scale_y, 1.0),
+            ]
+            crop = _svg_crop_from_pixel_bbox(image, pixel_bbox, pad=4)
+            if crop.size == 0:
+                continue
+            try:
+                result = ocr.predict(crop, return_word_box=False)
+            except Exception as exc:
+                _log_warn(f"paddleocr cell OCR failed: {exc}")
+                continue
+            lines = []
+            for page_result in result or []:
+                if isinstance(page_result, dict):
+                    rec_texts = page_result.get("rec_texts") or []
+                    lines.extend(str(item) for item in rec_texts if item)
+            text = _clean_cell_text(" ".join(lines))
+            if text:
+                cell["text"] = text
+                cell["translated_text"] = text
+                populated = True
+    return populated
+
+
+def ocr_table_cells_from_image(rendered: dict, grid: dict, region: dict) -> tuple[list[list[dict]], bool, str]:
+    rows: list[list[dict]] = []
+    for row_index in range(len(grid["y_edges"]) - 1):
+        row_cells: list[dict] = []
+        for col_index in range(len(grid["x_edges"]) - 1):
+            x0 = float(grid["x_edges"][col_index])
+            x1 = float(grid["x_edges"][col_index + 1])
+            y0 = float(grid["y_edges"][row_index])
+            y1 = float(grid["y_edges"][row_index + 1])
+            svg_bbox = _pixel_bbox_to_svg_bbox(rendered, [x0, y0, x1 - x0, y1 - y0])
+            cell = {
+                "row": row_index,
+                "col": col_index,
+                "text": "",
+                "translated_text": "",
+                "bbox": [svg_bbox[0], svg_bbox[1], svg_bbox[2], svg_bbox[3]],
+                "rowspan": 1,
+                "colspan": 1,
+                "image_assets": [],
+            }
+            row_cells.append(cell)
+        rows.append(row_cells)
+
+    if _extract_table_text_from_pdf_cells(region, rows):
+        return rows, False, "pdf_text_layer"
+    return rows, _ocr_table_cells_with_paddle(rendered, rows), "paddleocr"
+
+
+def build_table_data_from_svg_region(result_dir: Path, metadata: dict, region: dict) -> list[dict]:
+    source_svg = ROOT_DIR / region.get("source_svg", "")
+    if not source_svg.exists():
+        return []
+
+    rendered = render_region_svg_to_image(source_svg)
+    is_explicit_table = (
+        region.get("content_type") == "table_data"
+        or region.get("type") == "table"
+        or _is_title_block_table_region(region)
+    )
+    grids = [
+        grid
+        for grid in detect_table_grid_from_image(rendered, region, allow_full_region_fallback=is_explicit_table)
+        if _grid_candidate_is_reasonable_for_region(grid, rendered, region)
+    ]
+    table_items: list[dict] = []
+    for index, grid in enumerate(grids, start=1):
+        rows, ocr_used, text_source = ocr_table_cells_from_image(rendered, grid, region)
+        if not rows:
+            continue
+        extracted_text_count = sum(1 for row in rows for cell in row if (cell.get("text") or "").strip())
+        extracted_image_count = sum(len(cell.get("image_assets", [])) for row in rows for cell in row)
+        if extracted_text_count == 0 and extracted_image_count == 0:
+            _log_warn(
+                f"skip blank reconstructed table for {region.get('id')} "
+                f"(source={text_source}, grid={grid.get('grid_detection_method')})"
+            )
+            continue
+        table_bbox = _pixel_bbox_to_svg_bbox(rendered, grid["pixel_bbox"])
+        extraction_source = "svg_grid_pdf_text" if text_source == "pdf_text_layer" else "svg_only_ocr"
+        table_items.append(
+            {
+                "region_id": region["id"],
+                "table_id": f"{region['id']}_table_{index:02d}",
+                "source_svg": region["source_svg"],
+                "strict_selection_only": _strict_selection_only_enabled(),
+                "page_level_enhancement_disabled": _strict_selection_only_enabled(),
+                "type": region.get("type"),
+                "subtype": region.get("subtype"),
+                "display_title": region.get("display_title"),
+                "page_number": region.get("page_number"),
+                "bbox": {
+                    "x": table_bbox[0],
+                    "y": table_bbox[1],
+                    "width": table_bbox[2] - table_bbox[0],
+                    "height": table_bbox[3] - table_bbox[1],
+                    "unit": "svg_user_unit",
+                },
+                "page_size": {
+                    "width": float((region.get("asset_size") or {}).get("width") or rendered["svg_width"]),
+                    "height": float((region.get("asset_size") or {}).get("height") or rendered["svg_height"]),
+                    "unit": "svg_user_unit",
+                },
+                "page_bbox": region.get("page_bbox"),
+                "row_count": max(1, grid["row_count"]),
+                "col_count": max(1, grid["col_count"]),
+                "rows": rows,
+                "embedded_images": [],
+                "translation_required": any(
+                    _should_translate_table_cell({"subtype": region.get("subtype")}, cell)
+                    for row in rows
+                    for cell in row
+                ),
+                "table_extraction_source": extraction_source,
+                "ocr_used": bool(ocr_used),
+                "text_extraction_source": text_source,
+                "extracted_text_cell_count": extracted_text_count,
+                "grid_detection_method": grid["grid_detection_method"],
+                "table_detection_confidence": round(float(grid["table_detection_confidence"]), 4),
+            }
+        )
+    return table_items
+
+
+def _region_has_visual_table_features(region: dict) -> bool:
+    source_svg = ROOT_DIR / region.get("source_svg", "")
+    if not source_svg.exists():
+        return False
+    try:
+        rendered = render_region_svg_to_image(source_svg, scale=2.2)
+        grids = [
+            grid
+            for grid in detect_table_grid_from_image(rendered, region, allow_full_region_fallback=False)
+            if _grid_candidate_is_reasonable_for_region(grid, rendered, region)
+        ]
+    except Exception as exc:
+        _log_warn(f"region table feature detection failed for {region.get('id')}: {exc}")
+        return False
+    return any(grid["row_count"] >= 2 and grid["col_count"] >= 2 for grid in grids)
+
+
+def _is_title_block_table_region(region: dict) -> bool:
+    return region.get("content_type") == "title_block" and region.get("subtype") in TITLE_BLOCK_TABLE_SUBTYPES
+
+
+def _region_should_extract_as_table(region: dict) -> bool:
+    if region.get("type") == "table" or region.get("content_type") == "table_data" or _is_title_block_table_region(region):
+        return True
+    return _region_has_visual_table_features(region)
+
+
+def _region_table_finders(region: dict) -> list[dict[str, str]]:
+    strategies: list[dict[str, str]] = [{}]
+    if _is_title_block_table_region(region):
+        strategies.extend(
+            [
+                {"strategy": "lines"},
+                {"strategy": "lines_strict"},
+                {"strategy": "text"},
+            ]
+        )
+    return strategies
+
+
+def _detect_region_tables(page: fitz.Page, clip: fitz.Rect, region: dict) -> list:
+    tables = []
+    seen_bboxes: set[tuple[float, float, float, float]] = set()
+    for strategy in _region_table_finders(region):
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                finder = page.find_tables(clip=clip, **strategy)
+        except Exception:
+            continue
+        for table in finder.tables:
+            bbox = tuple(round(float(value), 3) for value in table.bbox)
+            if bbox in seen_bboxes:
+                continue
+            seen_bboxes.add(bbox)
+            tables.append(table)
+        if tables and not _is_title_block_table_region(region):
+            break
+    return tables
+
+
+def _tables_are_vertically_adjacent(
+    first_bbox: tuple[float, float, float, float],
+    second_bbox: tuple[float, float, float, float],
+    gap: float = 8.0,
+) -> bool:
+    horizontal_overlap = min(first_bbox[2], second_bbox[2]) - max(first_bbox[0], second_bbox[0])
+    vertical_gap = max(second_bbox[1] - first_bbox[3], first_bbox[1] - second_bbox[3], 0.0)
+    return horizontal_overlap > 0 and vertical_gap <= gap
+
+
+def _bbox_area(bbox: tuple[float, float, float, float]) -> float:
+    return max(0.0, bbox[2] - bbox[0]) * max(0.0, bbox[3] - bbox[1])
+
+
+def _bbox_overlap_ratio(first_bbox: tuple[float, float, float, float], second_bbox: tuple[float, float, float, float]) -> float:
+    min_area = min(_bbox_area(first_bbox), _bbox_area(second_bbox))
+    if min_area <= 0:
+        return 0.0
+    return _rect_overlap_area(first_bbox, second_bbox) / min_area
+
+
+def _select_region_tables(tables: list, clip: fitz.Rect, region: dict) -> list:
+    if not tables:
+        return []
+    if not _is_title_block_table_region(region):
+        return [
+            max(
+                tables,
+                key=lambda table: _rect_overlap_area(tuple(table.bbox), (clip.x0, clip.y0, clip.x1, clip.y1)),
+            )
+        ]
+
+    ordered = sorted(tables, key=lambda table: (float(table.bbox[1]), float(table.bbox[0])))
+    selected = [ordered[0]]
+    for table in ordered[1:]:
+        current_bbox = tuple(float(value) for value in table.bbox)
+        previous_bbox = tuple(float(value) for value in selected[-1].bbox)
+        overlap_ratio = _bbox_overlap_ratio(previous_bbox, current_bbox)
+        if overlap_ratio >= 0.85:
+            continue
+        if _tables_are_vertically_adjacent(previous_bbox, current_bbox) or _rect_overlap_area(previous_bbox, current_bbox) > 0:
+            selected.append(table)
+    return selected
+
+
+def _table_rows_with_metadata(table, region: dict) -> list[list[dict]]:
+    rows = _table_cell_grid(table)
+    table_bbox = tuple(float(value) for value in table.bbox)
+    _restore_missing_table_columns(rows, table_bbox, table.col_count)
     if region.get("subtype") == "feedback_wire_connector_table":
         for row in rows:
             for cell in row:
                 if cell.get("restored_from_missing_column") and cell.get("col") == 0:
-                    cell["text"] = "反馈线 Feedback Wire"
+                    cell["text"] = "鍙嶉绾?Feedback Wire"
                     cell["translated_text"] = "Feedback Wire"
-    source_svg = ROOT_DIR / metadata["source_svg"]
-    embedded_images = _detect_table_inner_images(source_svg, result_dir, region, main_bbox, nested_tables, rows)
-    restored_images = _crop_restored_image_cells(source_svg, result_dir, region, rows, start_index=len(embedded_images) + 1)
-    embedded_images.extend(restored_images)
-    table_data = {
-        "region_id": region["id"],
-        "source_svg": region["source_svg"],
-        "type": region.get("type"),
-        "subtype": region.get("subtype"),
-        "display_title": region.get("display_title"),
-        "page_number": region.get("page_number"),
-        "bbox": {"x": main_bbox[0], "y": main_bbox[1], "width": main_bbox[2] - main_bbox[0], "height": main_bbox[3] - main_bbox[1], "unit": "svg_user_unit"},
-        "page_size": {
-            "width": float((region.get("original_page") or {}).get("width") or 0.0),
-            "height": float((region.get("original_page") or {}).get("height") or 0.0),
-            "unit": "svg_user_unit",
-        },
-        "row_count": main_table.row_count,
-        "col_count": main_table.col_count,
-        "rows": rows,
-        "embedded_images": embedded_images,
-        "translation_required": any(_has_chinese(cell["text"]) for row in rows for cell in row),
-    }
-    _assign_images_to_cells(table_data)
-    return table_data
+    return rows
+
+
+def _combine_region_table_rows(
+    tables: list,
+    region: dict,
+) -> tuple[list[list[dict]], tuple[float, float, float, float], int, int]:
+    combined_rows: list[list[dict]] = []
+    row_offset = 0
+    max_col_count = 0
+    combined_bbox: tuple[float, float, float, float] | None = None
+    for table in tables:
+        table_bbox = tuple(float(value) for value in table.bbox)
+        if combined_bbox is None:
+            combined_bbox = table_bbox
+        else:
+            combined_bbox = (
+                min(combined_bbox[0], table_bbox[0]),
+                min(combined_bbox[1], table_bbox[1]),
+                max(combined_bbox[2], table_bbox[2]),
+                max(combined_bbox[3], table_bbox[3]),
+            )
+        rows = _table_rows_with_metadata(table, region)
+        for row in rows:
+            remapped_row = []
+            for cell in row:
+                updated = dict(cell)
+                updated["row"] = int(updated.get("row", 0)) + row_offset
+                remapped_row.append(updated)
+            combined_rows.append(remapped_row)
+        local_row_count = max(
+            (cell["row"] + cell.get("rowspan", 1) for row in rows for cell in row),
+            default=table.row_count,
+        )
+        row_offset += max(local_row_count, table.row_count)
+        max_col_count = max(max_col_count, table.col_count)
+    if combined_bbox is None:
+        combined_bbox = (0.0, 0.0, 0.0, 0.0)
+    return combined_rows, combined_bbox, row_offset, max_col_count
+
+
+def _title_block_value_should_stay_original(text: str) -> bool:
+    normalized = _clean_cell_text(text)
+    if not normalized:
+        return True
+    lowered = normalized.lower()
+    if lowered in TITLE_BLOCK_TRANSLATION_KEEP_UNITS:
+        return True
+    if normalized in {"△"}:
+        return True
+    if re.fullmatch(r"V\d+(?:\.\d+)*", normalized, flags=re.I):
+        return True
+    if re.fullmatch(r"\d{4}/\d{1,2}/\d{1,2}", normalized):
+        return True
+    if re.fullmatch(r"[A-Z]{1,4}", normalized):
+        return True
+    if re.fullmatch(r"[<>≥≤±=0-9./:%+\-]+", normalized):
+        return True
+    if re.fullmatch(r"[A-Za-z0-9_./:+\-]{4,}", normalized) and re.search(r"\d", normalized):
+        return True
+    return False
+
+
+def _should_translate_table_cell(table: dict, cell: dict) -> bool:
+    text = cell.get("text", "")
+    if not text or cell.get("image_assets"):
+        return False
+    if not _has_chinese(text):
+        return False
+    if table.get("subtype") in TITLE_BLOCK_TABLE_SUBTYPES and _title_block_value_should_stay_original(text):
+        return False
+    return True
+
+
+def _build_table_data_from_pdf_region(region: dict) -> list[dict]:
+    source_pdf = region.get("source_pdf")
+    page_number = region.get("page_number")
+    if not source_pdf or not page_number:
+        return []
+    pdf_path = ROOT_DIR / source_pdf
+    if not pdf_path.exists():
+        return []
+
+    page_bbox = region.get("page_bbox") or {}
+    clip = fitz.Rect(
+        float(page_bbox.get("x", 0.0)),
+        float(page_bbox.get("y", 0.0)),
+        float(page_bbox.get("x", 0.0) + page_bbox.get("width", 0.0)),
+        float(page_bbox.get("y", 0.0) + page_bbox.get("height", 0.0)),
+    )
+    with fitz.open(pdf_path) as doc:
+        page = doc[int(page_number) - 1]
+        words = page.get_text("words", clip=clip)
+        if not words:
+            return []
+        tables = _detect_region_tables(page, clip, region)
+        if not tables:
+            return []
+
+        selected_tables = _select_region_tables(tables, clip, region)
+        table_items: list[dict] = []
+        for index, table in enumerate(selected_tables, start=1):
+            rows = _table_rows_with_metadata(table, region)
+            table_bbox = tuple(float(value) for value in table.bbox)
+            row_count = max(
+                (cell["row"] + cell.get("rowspan", 1) for row in rows for cell in row),
+                default=table.row_count,
+            )
+            col_count = max(
+                (cell["col"] + cell.get("colspan", 1) for row in rows for cell in row),
+                default=table.col_count,
+            )
+            table_items.append(
+                {
+                    "region_id": region["id"],
+                    "table_id": f"{region['id']}_table_{index:02d}",
+                    "source_svg": region["source_svg"],
+                    "strict_selection_only": _strict_selection_only_enabled(),
+                    "page_level_enhancement_disabled": _strict_selection_only_enabled(),
+                    "type": region.get("type"),
+                    "subtype": region.get("subtype"),
+                    "display_title": region.get("display_title"),
+                    "page_number": region.get("page_number"),
+                    "bbox": {
+                        "x": table_bbox[0],
+                        "y": table_bbox[1],
+                        "width": table_bbox[2] - table_bbox[0],
+                        "height": table_bbox[3] - table_bbox[1],
+                        "unit": "svg_user_unit",
+                    },
+                    "page_size": {
+                        "width": float((region.get("original_page") or {}).get("width") or 0.0),
+                        "height": float((region.get("original_page") or {}).get("height") or 0.0),
+                        "unit": "svg_user_unit",
+                    },
+                    "page_bbox": region.get("page_bbox"),
+                    "row_count": max(1, row_count),
+                    "col_count": max(1, col_count),
+                    "rows": rows,
+                    "embedded_images": [],
+                    "translation_required": any(
+                        _should_translate_table_cell({"subtype": region.get("subtype")}, cell)
+                        for row in rows
+                        for cell in row
+                    ),
+                    "table_extraction_source": "pdf_text_layer_tables",
+                    "ocr_used": False,
+                    "text_extraction_source": "pdf_text_layer",
+                    "extracted_text_cell_count": sum(
+                        1 for row in rows for cell in row if (cell.get("text") or "").strip()
+                    ),
+                    "grid_detection_method": "pymupdf_find_tables",
+                    "table_detection_confidence": 0.99,
+                }
+            )
+        return table_items
+
+
+def _table_from_region(result_dir: Path, metadata: dict, region: dict) -> list[dict]:
+    try:
+        table_items = _build_table_data_from_pdf_region(region)
+        if not table_items:
+            table_items = build_table_data_from_svg_region(result_dir, metadata, region)
+    except Exception as exc:
+        _log_warn(f"svg-only table extraction failed for {result_dir.name}/{region.get('id')}: {exc}")
+        return []
+    for table_item in table_items:
+        _assign_images_to_cells(table_item)
+    return table_items
 
 
 def _module_type_from_content(content_type: str, subtype: str) -> str:
@@ -1014,9 +1827,11 @@ def cut_selected_svg_regions(svg_path: Path, output_dir: Path) -> tuple[list[Pat
         parent = parent_map.get(selection.element)
         if parent is not None:
             parent.remove(selection.element)
-    cleaned_svg = ET.tostring(tree.getroot(), encoding="unicode")
+    cleaned_svg = _normalize_svg_markup(ET.tostring(tree.getroot(), encoding="unicode"))
+    _validate_svg_namespace(cleaned_svg, f"cleaned svg for {svg_path.name}")
     debug_payload = {
         "source_svg": str(svg_path.relative_to(ROOT_DIR)).replace("\\", "/"),
+        "strict_selection_only": _strict_selection_only_enabled(),
         "selection_count": len(selections),
         "selections": [
             {
@@ -1065,15 +1880,14 @@ def cut_selected_svg_regions(svg_path: Path, output_dir: Path) -> tuple[list[Pat
     for index, selection in enumerate(ordered_selections, start=1):
         box = selection.final_box
         output_path = output_dir / f"region_{index:02d}.svg"
-        cropped_svg = (
-            '<?xml version="1.0" encoding="UTF-8" standalone="no"?>\n'
-            f'<svg{namespace_attrs} width="{box.width:g}" height="{box.height:g}" '
-            f'viewBox="{box.x0:g} {box.y0:g} {box.width:g} {box.height:g}" '
-            'version="1.1" overflow="hidden">\n'
-            f"{_svg_background_rect(box)}"
-            f"{inner}\n"
-            "</svg>\n"
+        cropped_svg = _build_strict_cropped_svg(
+            namespace_attrs=namespace_attrs,
+            inner=inner,
+            box=box,
+            clip_id=f"clip_region_{index:02d}",
         )
+        cropped_svg = _normalize_svg_markup(cropped_svg)
+        _validate_svg_namespace(cropped_svg, f"cropped svg {output_path.name}")
         output_path.write_text(cropped_svg, encoding="utf-8")
         outputs.append(output_path)
 
@@ -1153,6 +1967,8 @@ def cut_selected_svg_regions(svg_path: Path, output_dir: Path) -> tuple[list[Pat
                 "is_structure_diagram": False,
                 "is_table_data": False,
                 "text_preview": re.sub(r"\s+", " ", text)[:240],
+                "strict_selection_only": _strict_selection_only_enabled(),
+                "page_level_enhancement_disabled": _strict_selection_only_enabled(),
                 "selection_source": {
                     "element_id": selection.element.attrib.get("id"),
                     "stroke": selection.stroke,
@@ -1189,6 +2005,7 @@ def cut_selected_svg_regions(svg_path: Path, output_dir: Path) -> tuple[list[Pat
     metadata = {
         "source_svg": str(svg_path.relative_to(ROOT_DIR)).replace("\\", "/"),
         "source_pdf": str(source_pdf.relative_to(ROOT_DIR)).replace("\\", "/") if source_pdf else None,
+        "strict_selection_only": _strict_selection_only_enabled(),
         "document_type": "mechanical mounting drawing",
         "style_guide": {
             "target_region": "EU/US engineering clients",
@@ -1279,6 +2096,8 @@ def convert_pdf_to_svg(pdf_path: Path, output_dir: Path) -> Path:
         f"{body}\n"
         "</svg>\n"
     )
+    combined_svg = _normalize_svg_markup(combined_svg)
+    _validate_svg_namespace(combined_svg, f"origin svg {output_path.name}")
     output_path.write_text(combined_svg, encoding="utf-8")
     return output_path
 
@@ -1626,6 +2445,8 @@ def convert_pdf_to_pre_box_svg(pdf_path: Path, output_dir: Path) -> tuple[Path, 
         f"{overlay}\n"
         "</svg>\n"
     )
+    combined_svg = _normalize_svg_markup(combined_svg)
+    _validate_svg_namespace(combined_svg, f"pre box svg {output_path.name}")
     output_path.write_text(combined_svg, encoding="utf-8")
     return output_path, box_count
 
@@ -1704,6 +2525,8 @@ def cut_boxes(force: bool = False) -> int:
     total = 0
     converted = 0
     _log_info(f"Found {len(svg_files)} SVG file(s). Output: {RESULTS_DIR.relative_to(ROOT_DIR)}")
+    if _strict_selection_only_enabled():
+        _log_info("Strict selection-only mode enabled: cropped region assets will be hard-clipped.")
     for svg_path in svg_files:
         output_dir = RESULTS_DIR / svg_path.stem
         result_json = output_dir / "result.json"
@@ -2110,6 +2933,7 @@ def _deepseek_translate_terms(texts: list[str]) -> dict[str, str]:
         "Translate mechanical drawing table cell text to concise professional English. "
         "If a cell already contains Chinese + English mixed text, return only the existing English term, corrected if needed. "
         "If a cell contains no Chinese, return it unchanged. "
+        "For title blocks and revision tables, keep part numbers, revision codes, dates, units, ratios, and approval initials unchanged. "
         "Keep units, numbers, model numbers, symbols, colors, pin names, and abbreviations concise. "
         "If English would be much longer than Chinese, use standard engineering abbreviations. "
         "Return JSON only as an object mapping original strings to translated strings.\n"
@@ -2145,7 +2969,7 @@ def _translate_tables(tables: list[dict]) -> None:
             continue
         for row in table["rows"]:
             for cell in row:
-                if cell.get("text") and not cell.get("image_assets"):
+                if _should_translate_table_cell(table, cell):
                     texts.append(cell["text"])
     if not texts:
         return
@@ -2160,6 +2984,8 @@ def _translate_tables(tables: list[dict]) -> None:
                 text = cell.get("text", "")
                 if cell.get("image_assets"):
                     cell["translated_text"] = ""
+                elif not _should_translate_table_cell(table, cell):
+                    cell["translated_text"] = text
                 else:
                     cell["translated_text"] = translations.get(text, text)
 
@@ -2232,40 +3058,63 @@ def extract_tables(force: bool = False) -> int:
     processed = 0
     for result_json in result_json_files:
         result_dir = result_json.parent
-        metadata = json.loads(result_json.read_text(encoding="utf-8"))
-        tables = []
-        for region in metadata.get("regions", []):
-            if region.get("type") != "table" and region.get("content_type") != "table_data":
-                continue
-            table_data = _table_from_region(result_dir, metadata, region)
-            if table_data is None:
-                continue
-            tables.append(table_data)
-        _translate_tables(tables)
-
         tables_path = result_dir / TABLE_JSON_NAME
         if _should_skip(tables_path, force):
             _log_info(f"[skip] {tables_path.relative_to(ROOT_DIR)}")
             processed += 1
             continue
+        metadata = json.loads(result_json.read_text(encoding="utf-8"))
+        tables: list[dict] = []
+        for region in metadata.get("regions", []):
+            if not _region_should_extract_as_table(region):
+                continue
+            table_items = _table_from_region(result_dir, metadata, region)
+            if not table_items:
+                continue
+            tables.extend(table_items)
+        _translate_tables(tables)
+
         tables_payload = {
             "source_json": str(result_json.relative_to(ROOT_DIR)).replace("\\", "/"),
+            "strict_selection_only": _strict_selection_only_enabled(),
             "table_count": len(tables),
             "tables": tables,
         }
         tables_path.write_text(json.dumps(tables_payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
-        table_regions = {table["region_id"]: table for table in tables}
+        table_regions: dict[str, list[dict]] = {}
+        for table in tables:
+            table_regions.setdefault(table["region_id"], []).append(table)
         for region in metadata.get("regions", []):
-            table = table_regions.get(region["id"])
-            if not table:
+            region_tables = table_regions.get(region["id"], [])
+            if not region_tables:
                 continue
+            primary_table = max(
+                region_tables,
+                key=lambda item: (
+                    float(item.get("table_detection_confidence") or 0.0),
+                    float((item.get("bbox") or {}).get("width") or 0.0)
+                    * float((item.get("bbox") or {}).get("height") or 0.0),
+                ),
+            )
             region["table_json"] = str(tables_path.relative_to(ROOT_DIR)).replace("\\", "/")
+            region["table_json_ids"] = [item.get("table_id") for item in region_tables if item.get("table_id")]
             region["table_reconstructed"] = True
-            region["translation_required"] = table.get("translation_required", False)
+            region["translation_required"] = any(item.get("translation_required", False) for item in region_tables)
+            region["strict_selection_only"] = _strict_selection_only_enabled()
+            region["page_level_enhancement_disabled"] = primary_table.get(
+                "page_level_enhancement_disabled",
+                _strict_selection_only_enabled(),
+            )
             region["embedded_table_images"] = [
-                image["source_svg"] for image in table.get("embedded_images", [])
+                image["source_svg"]
+                for item in region_tables
+                for image in item.get("embedded_images", [])
             ]
+            region["table_extraction_source"] = primary_table.get("table_extraction_source", "svg_only_ocr")
+            region["ocr_used"] = primary_table.get("ocr_used", False)
+            region["grid_detection_method"] = primary_table.get("grid_detection_method")
+            region["table_detection_confidence"] = primary_table.get("table_detection_confidence", 0.0)
         result_json.write_text(json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8")
         processed += 1
         _log_info(f"[ok] tables -> {tables_path.relative_to(ROOT_DIR)} ({len(tables)} table region(s))")
@@ -2305,13 +3154,30 @@ def _attach_table_data(metadata: dict, result_dir: Path) -> None:
     if not tables_path.exists():
         return
     payload = json.loads(tables_path.read_text(encoding="utf-8"))
-    tables_by_region = {table["region_id"]: table for table in payload.get("tables", [])}
+    tables_by_region: dict[str, list[dict]] = {}
+    for table in payload.get("tables", []):
+        tables_by_region.setdefault(table["region_id"], []).append(table)
     for region in metadata.get("regions", []):
-        if region["id"] in tables_by_region:
-            region["_table_data"] = tables_by_region[region["id"]]
+        region_tables = tables_by_region.get(region["id"], [])
+        if region_tables:
+            region["_table_data_list"] = sorted(
+                region_tables,
+                key=lambda item: (
+                    float((item.get("bbox") or {}).get("y") or 0.0),
+                    float((item.get("bbox") or {}).get("x") or 0.0),
+                ),
+            )
+            region["_table_data"] = max(
+                region_tables,
+                key=lambda item: (
+                    float(item.get("table_detection_confidence") or 0.0),
+                    float((item.get("bbox") or {}).get("width") or 0.0)
+                    * float((item.get("bbox") or {}).get("height") or 0.0),
+                ),
+            )
 
 
-def _render_table_html(table_data: dict, html_path: Path) -> str:
+def _table_render_metrics(table_data: dict) -> dict[str, float]:
     row_count = max(1, int(table_data.get("row_count") or len(table_data.get("rows", [])) or 1))
     col_count = max(1, int(table_data.get("col_count") or 1))
     bbox = table_data.get("bbox") or {}
@@ -2332,6 +3198,18 @@ def _render_table_html(table_data: dict, html_path: Path) -> str:
     font_size_pt = _clamp(min(row_limited_pt, col_limited_pt, 7.2), 3.4, 7.2)
     line_height = 1.05 if font_size_pt < 4.8 else 1.12
     row_height = 100.0 / row_count
+    return {
+        "row_count": row_count,
+        "col_count": col_count,
+        "font_size_pt": font_size_pt,
+        "line_height": line_height,
+        "row_height_percent": row_height,
+    }
+
+
+def _render_table_html(table_data: dict, html_path: Path) -> str:
+    metrics = _table_render_metrics(table_data)
+    row_count = int(metrics["row_count"])
     rows_html = []
     for row in table_data.get("rows", []):
         cells_html = []
@@ -2344,14 +3222,15 @@ def _render_table_html(table_data: dict, html_path: Path) -> str:
                 image_html += f'<img class="table-cell-image" src="{src}" alt="{html.escape(label)}" />'
             cells_html.append(
                 f'<td rowspan="{int(cell.get("rowspan", 1))}" colspan="{int(cell.get("colspan", 1))}" '
-                f'style="height:{row_height:.6f}%;">'
+                f'style="height:{metrics["row_height_percent"]:.6f}%;">'
                 f'<div class="cell-content">{text}{image_html}</div></td>'
             )
         rows_html.append(f"<tr>{''.join(cells_html)}</tr>")
     return f"""
       <table class="rebuild-table"
              data-region-id="{html.escape(table_data.get('region_id', ''))}"
-             style="font-size:{font_size_pt:.3f}pt;line-height:{line_height:.3f};">
+             data-table-id="{html.escape(table_data.get('table_id', ''))}"
+             style="font-size:{metrics["font_size_pt"]:.3f}pt;line-height:{metrics["line_height"]:.3f};">
         <tbody>
           {''.join(rows_html)}
         </tbody>
@@ -2359,9 +3238,99 @@ def _render_table_html(table_data: dict, html_path: Path) -> str:
     """
 
 
+def _svg_text_to_tspans(text: str) -> str:
+    lines = html.escape(text).splitlines() or [""]
+    if not lines:
+        lines = [""]
+    tspans = [f'<tspan x="50%" dy="0">{lines[0] or " "}</tspan>']
+    for line in lines[1:]:
+        tspans.append(f'<tspan x="50%" dy="1.2em">{line or " "}</tspan>')
+    return "".join(tspans)
+
+
+def _render_table_svg(table_data: dict, svg_path: Path, width: float, height: float) -> str:
+    metrics = _table_render_metrics(table_data)
+    row_count = int(metrics["row_count"])
+    col_count = int(metrics["col_count"])
+    col_width = width / max(1, col_count)
+    row_height = height / max(1, row_count)
+    font_size = metrics["font_size_pt"] * 1.333333
+    image_scale = 0.88
+    image_margin = min(width, height) * 0.01
+    parts = [
+        '<g class="svg-table">',
+        f'<rect x="0" y="0" width="{width:.6f}" height="{height:.6f}" fill="#ffffff" stroke="#111111" stroke-width="0.8" />',
+    ]
+    for row in table_data.get("rows", []):
+        for cell in row:
+            cell_x = float(cell.get("col", 0)) * col_width
+            cell_y = float(cell.get("row", 0)) * row_height
+            cell_width = max(col_width, float(cell.get("colspan", 1)) * col_width)
+            cell_height = max(row_height, float(cell.get("rowspan", 1)) * row_height)
+            parts.append(
+                f'<rect x="{cell_x:.6f}" y="{cell_y:.6f}" width="{cell_width:.6f}" height="{cell_height:.6f}" '
+                'fill="#ffffff" stroke="#111111" stroke-width="0.65" />'
+            )
+            text = cell.get("translated_text") or cell.get("text") or ""
+            if text:
+                foreign_text = html.escape(text).replace("\n", "<br/>")
+                parts.append(
+                    f'<foreignObject x="{cell_x + 1.5:.6f}" y="{cell_y + 1.0:.6f}" '
+                    f'width="{max(cell_width - 3.0, 1.0):.6f}" height="{max(cell_height - 2.0, 1.0):.6f}">'
+                    '<div xmlns="http://www.w3.org/1999/xhtml" '
+                    f'style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;'
+                    f'text-align:center;font-family:Arial, Helvetica, Microsoft YaHei, SimSun, sans-serif;'
+                    f'font-size:{font_size:.3f}px;line-height:{metrics["line_height"]:.3f};overflow:hidden;word-break:break-word;">'
+                    f'{foreign_text}</div></foreignObject>'
+                )
+            for image_asset in cell.get("image_assets", []):
+                src = html.escape(_relative_asset(image_asset["source_svg"], svg_path))
+                img_width = max(cell_width * image_scale, 1.0)
+                img_height = max(cell_height * 0.5, 1.0)
+                img_x = cell_x + (cell_width - img_width) / 2.0
+                img_y = cell_y + cell_height - img_height - image_margin
+                parts.append(
+                    f'<image href="{src}" x="{img_x:.6f}" y="{img_y:.6f}" '
+                    f'width="{img_width:.6f}" height="{img_height:.6f}" preserveAspectRatio="xMidYMid meet" />'
+                )
+    parts.append("</g>")
+    return "".join(parts)
+
+
+def _render_table_group_html(table_items: list[dict], html_path: Path) -> str:
+    blocks = []
+    for index, table_data in enumerate(table_items, start=1):
+        label = html.escape(table_data.get("display_title") or table_data.get("table_id") or f"Table {index}")
+        blocks.append(
+            f'<div class="table-block" data-table-id="{html.escape(table_data.get("table_id", ""))}">'
+            f'<div class="table-block-title">{label}</div>'
+            f'{_render_table_html(table_data, html_path)}'
+            "</div>"
+        )
+    return f'<div class="table-stack">{"".join(blocks)}</div>'
+
+
+def _render_table_group_svg(table_items: list[dict], svg_path: Path, width: float, height: float) -> str:
+    if not table_items:
+        return ""
+    gap = min(6.0, max(height * 0.02, 1.5))
+    usable_height = max(height - gap * (len(table_items) - 1), 1.0)
+    block_height = usable_height / len(table_items)
+    parts = ['<g class="svg-table-stack">']
+    current_y = 0.0
+    for table_data in table_items:
+        parts.append(f'<g transform="translate(0,{current_y:.6f})">')
+        parts.append(_render_table_svg(table_data, svg_path, width, block_height))
+        parts.append("</g>")
+        current_y += block_height + gap
+    parts.append("</g>")
+    return "".join(parts)
+
+
 def _region_visual_html(region: dict, html_path: Path) -> str:
-    if region.get("_table_data"):
-        return _render_table_html(region["_table_data"], html_path)
+    table_items = region.get("_table_data_list") or ([] if not region.get("_table_data") else [region["_table_data"]])
+    if table_items:
+        return _render_table_group_html(table_items, html_path)
     src = html.escape(_relative_asset(region["source_svg"], html_path))
     title = html.escape(_region_title(region))
     return f'<img src="{src}" alt="{title}" />'
@@ -2485,6 +3454,17 @@ def build_layout_html(metadata: dict, html_path: Path) -> str:
       width: 100%;
       max-height: 93mm;
       object-fit: contain;
+    }}
+    .table-stack {{
+      display: flex;
+      flex-direction: column;
+      gap: 2.5mm;
+    }}
+    .table-block-title {{
+      margin: 0 0 1mm;
+      color: #6f6342;
+      font-size: 7.5pt;
+      font-weight: 700;
     }}
     .table-card img {{
       max-height: 120mm;
@@ -3085,9 +4065,26 @@ def build_origin_layout_html(metadata: dict, html_path: Path) -> str:
       overflow: hidden;
     }}
     .origin-module > img,
-    .origin-module > .rebuild-table {{
+    .origin-module > .rebuild-table,
+    .origin-module > .table-stack {{
       width: 100%;
       height: 100%;
+    }}
+    .table-stack {{
+      display: flex;
+      flex-direction: column;
+      gap: 1.2mm;
+    }}
+    .table-block {{
+      flex: 1 1 auto;
+      min-height: 0;
+    }}
+    .table-block-title {{
+      margin: 0 0 0.6mm;
+      color: #6f6342;
+      font-size: 6pt;
+      font-weight: 700;
+      line-height: 1.1;
     }}
     .rebuild-table {{
       border-collapse: collapse;
@@ -3250,9 +4247,26 @@ def build_origin_optimized_layout_html(metadata: dict, plan: dict, html_path: Pa
       overflow: hidden;
     }}
     .origin-module > img,
-    .origin-module > .rebuild-table {{
+    .origin-module > .rebuild-table,
+    .origin-module > .table-stack {{
       width: 100%;
       height: 100%;
+    }}
+    .table-stack {{
+      display: flex;
+      flex-direction: column;
+      gap: 1.2mm;
+    }}
+    .table-block {{
+      flex: 1 1 auto;
+      min-height: 0;
+    }}
+    .table-block-title {{
+      margin: 0 0 0.6mm;
+      color: #6f6342;
+      font-size: 6pt;
+      font-weight: 700;
+      line-height: 1.1;
     }}
     .rebuild-table {{
       border-collapse: collapse;
@@ -3296,47 +4310,160 @@ def build_origin_optimized_layout_html(metadata: dict, plan: dict, html_path: Pa
 """
 
 
+def _svg_region_visual(region: dict, target_path: Path, width: float, height: float) -> str:
+    table_items = region.get("_table_data_list") or ([] if not region.get("_table_data") else [region["_table_data"]])
+    if table_items:
+        return _render_table_group_svg(table_items, target_path, width, height)
+    src = html.escape(_relative_asset(region["source_svg"], target_path))
+    title = html.escape(_region_title(region))
+    return (
+        f'<image href="{src}" x="0" y="0" width="{width:.6f}" height="{height:.6f}" '
+        f'preserveAspectRatio="xMidYMid meet"><title>{title}</title></image>'
+    )
+
+
+def _svg_module_group(region: dict, target_path: Path, x: float, y: float, width: float, height: float) -> str:
+    title = html.escape(_region_title(region))
+    return (
+        f'<g class="origin-module" data-region-id="{html.escape(region["id"])}" transform="translate({x:.6f},{y:.6f})">'
+        f'<title>{title}</title>'
+        f"{_svg_region_visual(region, target_path, width, height)}"
+        "</g>"
+    )
+
+
+def _render_origin_layout_svg(metadata: dict, target_path: Path, pages: list[dict], module_positions: dict[str, dict]) -> str:
+    source_pdf = html.escape(metadata.get("source_pdf") or "")
+    page_gap = 18.0
+    total_width = max((float(page.get("width") or 0.0) for page in pages), default=841.89)
+    total_height = sum(float(page.get("height") or 0.0) for page in pages) + page_gap * max(len(pages) - 1, 0)
+    page_groups = []
+    current_y = 0.0
+    for page in pages:
+        page_number = page.get("page_number") or page.get("source_page_number") or page.get("page_no") or 1
+        page_width = float(page.get("width") or total_width)
+        page_height = float(page.get("height") or 595.0)
+        region_parts = [
+            f'<rect x="0" y="0" width="{page_width:.6f}" height="{page_height:.6f}" fill="#ffffff" stroke="#cfcfcf" stroke-width="1" />',
+            f'<text x="12" y="18" font-family="Arial, Helvetica, Microsoft YaHei, SimSun, sans-serif" font-size="10" fill="#8b8b8b">'
+            f'Source: {source_pdf} · Page {page_number}</text>',
+        ]
+        for region in sorted(metadata["regions"], key=lambda item: item.get("z_index") or item.get("reading_order") or 0):
+            if region.get("page_number") != page_number:
+                continue
+            position = module_positions.get(region["id"]) or {}
+            x = float(position.get("x", 0.0)) * page_width
+            y = float(position.get("y", 0.0)) * page_height
+            width = float(position.get("width", 0.0)) * page_width
+            height = float(position.get("height", 0.0)) * page_height
+            if width <= 0 or height <= 0:
+                continue
+            region_parts.append(_svg_module_group(region, target_path, x, y, width, height))
+        page_groups.append(
+            f'<g class="origin-page" transform="translate(0,{current_y:.6f})">{"".join(region_parts)}</g>'
+        )
+        current_y += page_height + page_gap
+    svg = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="no"?>\n'
+        f'<svg xmlns="{SVG_NAMESPACE_URI}" xmlns:xlink="{XLINK_NAMESPACE_URI}" '
+        f'width="{total_width:.6f}" height="{total_height:.6f}" viewBox="0 0 {total_width:.6f} {total_height:.6f}">\n'
+        '<rect x="0" y="0" width="100%" height="100%" fill="#f6f6f6" />'
+        f'{"".join(page_groups)}\n'
+        "</svg>\n"
+    )
+    return _normalize_svg_markup(svg)
+
+
+def build_origin_layout_svg(metadata: dict, svg_path: Path) -> str:
+    pages = metadata.get("pages") or [
+        {
+            "page_number": 1,
+            "width": metadata.get("canvas", {}).get("width", 841.89),
+            "height": metadata.get("canvas", {}).get("height", 595.276),
+        }
+    ]
+    module_positions = {
+        region["id"]: region.get("layout_position") or {}
+        for region in metadata.get("regions", [])
+    }
+    return _render_origin_layout_svg(metadata, svg_path, pages, module_positions)
+
+
+def build_origin_optimized_layout_svg(metadata: dict, plan: dict, svg_path: Path) -> str:
+    pages = metadata.get("pages") or []
+    pages_by_number = {page["page_number"]: page for page in pages}
+    ordered_pages = []
+    module_positions: dict[str, dict] = {}
+    for page_plan in plan.get("pages", []):
+        source_page_number = page_plan.get("source_page_number") or page_plan.get("page_no")
+        page = pages_by_number.get(source_page_number)
+        if page is None:
+            continue
+        ordered_pages.append(page)
+        for module in page_plan.get("modules", []):
+            module_positions[str(module.get("id"))] = {
+                "x": module.get("x", 0.0),
+                "y": module.get("y", 0.0),
+                "width": module.get("width", 0.0),
+                "height": module.get("height", 0.0),
+            }
+    if not ordered_pages:
+        return build_origin_layout_svg(metadata, svg_path)
+    return _render_origin_layout_svg(metadata, svg_path, ordered_pages, module_positions)
+
+
 def render_one_result(result_json: Path) -> Path:
     result_json = result_json.resolve()
     result_dir = result_json.parent
     result_html = result_dir / "result.html"
     result_pdf = result_dir / "result.pdf"
+    result_svg = result_dir / RESULT_SVG_NAME
     metadata = json.loads(result_json.read_text(encoding="utf-8"))
+    if metadata.get("strict_selection_only"):
+        _log_info(f"[strict_selection_only] render html/pdf from cropped region assets only: {result_dir.name}")
     _attach_table_data(metadata, result_dir)
     layout_mode = _layout_mode()
     page_plan_path = result_dir / "page_plan.json"
     origin_opt_plan_path = result_dir / "origin_optimized_plan.json"
+    svg_text = ""
     if layout_mode == 1:
         html_text = build_origin_layout_html(metadata, result_html)
+        svg_text = build_origin_layout_svg(metadata, result_svg)
     elif layout_mode == 2:
         if not origin_opt_plan_path.exists():
             origin_opt_plan_path = _write_origin_optimized_plan(result_json)
             _log_info(f"[ok] origin optimized plan -> {origin_opt_plan_path.relative_to(ROOT_DIR)}")
         origin_opt_plan = json.loads(origin_opt_plan_path.read_text(encoding="utf-8"))
         html_text = build_origin_optimized_layout_html(metadata, origin_opt_plan, result_html)
+        svg_text = build_origin_optimized_layout_svg(metadata, origin_opt_plan, result_svg)
     elif page_plan_path.exists():
         page_plan = json.loads(page_plan_path.read_text(encoding="utf-8"))
         html_text = build_layout_html_from_plan(metadata, page_plan, result_html)
+        svg_text = build_origin_layout_svg(metadata, result_svg)
     else:
         html_text = build_layout_html(metadata, result_html)
+        svg_text = build_origin_layout_svg(metadata, result_svg)
     result_html.write_text(html_text, encoding="utf-8")
     _log_info(f"[ok] html -> {result_html.relative_to(ROOT_DIR)}")
+    result_svg.write_text(svg_text, encoding="utf-8")
+    _log_info(f"[ok] svg -> {result_svg.relative_to(ROOT_DIR)}")
     try:
-        from weasyprint import HTML
+        with _sanitized_weasyprint_environment():
+            from weasyprint import HTML
 
-        output_candidates = [
-            result_pdf,
-            result_pdf.with_name("result_manual.pdf"),
-            result_pdf.with_name(f"result_{datetime.now().strftime('%Y%m%d_%H%M%S')}.pdf"),
-        ]
-        output_pdf = None
-        for candidate in output_candidates:
-            try:
-                HTML(filename=str(result_html), base_url=str(result_html.parent)).write_pdf(str(candidate))
-            except PermissionError:
-                continue
-            output_pdf = candidate
-            break
+            output_candidates = [
+                result_pdf,
+                result_pdf.with_name("result_manual.pdf"),
+                result_pdf.with_name(f"result_{datetime.now().strftime('%Y%m%d_%H%M%S')}.pdf"),
+            ]
+            output_pdf = None
+            for candidate in output_candidates:
+                try:
+                    HTML(filename=str(result_html), base_url=str(result_html.parent)).write_pdf(str(candidate))
+                except PermissionError:
+                    continue
+                output_pdf = candidate
+                break
         if output_pdf is None:
             raise PermissionError("All candidate PDF output paths are locked.")
     except Exception as exc:
@@ -3361,7 +4488,8 @@ def render_html(force: bool = False) -> int:
             result_dir = result_json.parent
             result_html = result_dir / "result.html"
             result_pdf = result_dir / "result.pdf"
-            if result_html.exists() and result_pdf.exists() and not force:
+            result_svg = result_dir / RESULT_SVG_NAME
+            if result_html.exists() and result_pdf.exists() and result_svg.exists() and not force:
                 _log_info(f"[skip] {result_pdf.relative_to(ROOT_DIR)}")
                 rendered += 1
                 continue
@@ -3411,6 +4539,10 @@ def process_bbox_svg(force: bool = False) -> int:
     return 0
 
 
+def preview_server() -> int:
+    return start_preview_server()
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="PDF -> SVG -> modular result pipeline.")
     parser.add_argument(
@@ -3429,6 +4561,7 @@ def parse_args() -> argparse.Namespace:
             "render_html",
             "ai_layout_plan",
             "ai_origin_layout_opt",
+            "preview_server",
         ],
         help="Run the selected task.",
     )
@@ -3452,6 +4585,7 @@ def main() -> int:
         "render_html": render_result,
         "ai_layout_plan": ai_layout_plan,
         "ai_origin_layout_opt": ai_origin_layout_opt,
+        "preview_server": preview_server,
     }
     handler = command_map[args.command]
     return handler(force=args.force) if "force" in handler.__code__.co_varnames else handler()
