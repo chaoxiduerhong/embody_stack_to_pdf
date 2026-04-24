@@ -1,0 +1,29 @@
+# Local environment
+.env
+.venv/
+venv/
+
+# Python cache
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+
+# OS / editor
+.DS_Store
+Thumbs.db
+
+# Legacy experiment outputs
+test2/
+storage/svg/
+storage/pre_box/
+
+# Runtime pipeline data
+storage/data/origin_pdf/
+storage/data/origin_svg/
+storage/data/origin_bbox_svg/
+storage/data/result/
+
+# Common generated binaries / exports
+*.log
+*.tmp
